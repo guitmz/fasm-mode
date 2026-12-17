@@ -32,7 +32,6 @@
 (require 'subr-x)
 (require 'term)
 (require 'xref)
-(require 'treesit nil t)
 (require 'fasm-mode-data)
 
 (defgroup fasm nil
@@ -127,11 +126,6 @@ Fixed arguments are fine, like \"objdump --no-show-raw-insn\"."
   :type 'string
   :group 'fasm)
 
-(defcustom fasm-ndisasm-command "ndisasm"
-  "Command used by `fasm-ndisasm-output'."
-  :type 'string
-  :group 'fasm)
-
 (defcustom fasm-enable-flymake t
   "Turn on `flymake-mode' in FASM buffers."
   :type 'boolean
@@ -148,12 +142,14 @@ Fixed arguments are fine, like \"objdump --no-show-raw-insn\"."
   :group 'fasm)
 
 (defconst fasm-imenu-generic-expression
-  '(("Sections" "^[ \t]*section[ \t]+\\([^ \t;]+\\)" 1)
-    ("Labels" "^[ \t]*\\([[:word:]_.$@~?!]+\\):" 1)
+  `(("Sections" "^[ \t]*section[ \t]+\\([^ \t;]+\\)" 1)
+    ("Labels" "^[ \t]*\\([[:word:]_$@~?!][[:word:]_.$@~?!]*\\):" 1)
     ("Local Labels" "^[ \t]*\\(\\.[[:word:]_.$@~?!]+\\):" 1)
     ("Macros" "^[ \t]*macro[ \t]+\\([[:word:]_.$@~?!]+\\)" 1)
     ("Structures" "^[ \t]*struc[ \t]+\\([[:word:]_.$@~?!]+\\)" 1)
-    ("Fields" "^[ \t]*\\(\\.[[:word:]_.$@~?!]+\\)[ \t]+\\(?:db\\|dw\\|dd\\|dq\\|dt\\|rb\\|rw\\|rd\\|rq\\|rt\\)\\>" 1))
+    ("Fields" ,(concat "^[ \t]*\\(\\.[[:word:]_.$@~?!]+\\)[ \t]+"
+                       (regexp-opt fasm-data-sizes 'symbols))
+     1))
   "Imenu expressions for `fasm-mode'.")
 
 (defconst fasm--definition-regexp
@@ -178,38 +174,6 @@ Fixed arguments are fine, like \"objdump --no-show-raw-insn\"."
     ("local" . "local a, b: declare macro-local symbols.")
     ("equ" . "name equ value: define a symbolic constant."))
   "Short documentation strings used by `fasm-eldoc-function'.")
-
-(defconst fasm--treesit-font-lock-settings
-  (when (featurep 'treesit)
-    (treesit-font-lock-rules
-     :language 'asm
-     :feature 'label
-     '((label (ident) @fasm-label))
-     :language 'asm
-     :feature 'bracket
-     '((ptr "[" @fasm-instruction "]" @fasm-instruction))
-     :language 'asm
-     :feature 'keyword
-     '((instruction kind: (word) @fasm-instruction))
-     :language 'asm
-     :feature 'string
-     '((string) @font-lock-string-face)
-     :language 'asm
-     :feature 'constant
-     '((int) @fasm-constant)
-     :language 'asm
-     :feature 'variable
-     '((reg (word) @fasm-register))))
-  "Tree-sitter font-lock settings for `fasm-ts-mode'.")
-
-(defconst fasm--treesit-indent-rules
-  (when (featurep 'treesit)
-    `((asm
-       ((parent-is "program") column-0 0)
-       ((node-is "label") column-0 0)
-       ((match "instruction" "program" nil nil) standalone-parent 0)
-       ((match "meta" "program" nil nil) standalone-parent 0))))
-  "Tree-sitter indentation rules for `fasm-ts-mode'.")
 
 (defconst fasm--block-opening-keywords
   '("if" "while" "repeat" "virtual"
@@ -335,13 +299,26 @@ Look in DIRECTORY first, then in `fasm-include-path'."
             (mapcar (lambda (dir) (expand-file-name name dir))
                     (cons directory (mapcar #'expand-file-name fasm-include-path)))))
 
-(defun fasm--map-source-buffers (function)
-  "Call FUNCTION in this buffer and every source it includes.
+(defconst fasm--include-regexp "^[ \t]*include[ \t]+['\"]\\([^'\"\n]+\\)['\"]"
+  "Regexp matching a literal include, with the path in group 1.")
+
+(defun fasm--map-source-buffers (function &optional file)
+  "Call FUNCTION in this buffer, or FILE, and every source it includes.
 Only quoted literal paths are followed.  Missing files are skipped and
 each file is visited once, so include cycles are fine."
   (let ((seen (make-hash-table :test #'equal)))
     (cl-labels
-        ((walk ()
+        ((visit (file)
+           (if-let* ((existing (find-buffer-visiting file)))
+               (with-current-buffer existing (walk))
+             (with-temp-buffer
+               (insert-file-contents file)
+               (setq buffer-file-name file)
+               ;; Or killing the temp buffer asks to save it.
+               (set-buffer-modified-p nil)
+               (set-syntax-table fasm-mode-syntax-table)
+               (walk))))
+         (walk ()
            (let ((key (if buffer-file-name
                           (file-truename buffer-file-name)
                         (current-buffer))))
@@ -354,21 +331,37 @@ each file is visited once, so include cycles are fine."
                                       (file-name-directory buffer-file-name)
                                     default-directory))
                        files)
-                   (while (re-search-forward
-                           "^[ \t]*include[ \t]+['\"]\\([^'\"\n]+\\)['\"]" nil t)
+                   (while (re-search-forward fasm--include-regexp nil t)
                      (when-let* ((file (fasm--resolve-include
                                         (match-string-no-properties 1) directory)))
                        (push file files)))
-                   (dolist (file (nreverse files))
-                     (let ((existing (find-buffer-visiting file)))
-                       (if existing
-                           (with-current-buffer existing (walk))
-                         (with-temp-buffer
-                           (insert-file-contents file)
-                           (setq buffer-file-name file)
-                           (set-syntax-table fasm-mode-syntax-table)
-                           (walk)))))))))))
-      (walk))))
+                   (mapc #'visit (nreverse files))))))))
+      (if file (visit file) (walk)))))
+
+(defun fasm--include-line-leading-to (target)
+  "Return the line of this buffer's include that leads to file TARGET.
+The include may reach it through other includes."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((name (file-name-nondirectory target))
+          (directory (if buffer-file-name
+                         (file-name-directory buffer-file-name)
+                       default-directory))
+          line)
+      (while (and (not line) (re-search-forward fasm--include-regexp nil t))
+        (let* ((here (line-number-at-pos))
+               (path (match-string-no-properties 1))
+               (file (fasm--resolve-include path directory)))
+          (if (equal (file-name-nondirectory path) name)
+              (setq line here)
+            (when file
+              (save-excursion
+              (fasm--map-source-buffers
+               (lambda ()
+                 (when (equal (file-name-nondirectory buffer-file-name) name)
+                     (setq line here)))
+                 file))))))
+      line)))
 
 (defun fasm--buffer-symbols ()
   "Return identifiers defined in this buffer and its included sources."
@@ -442,35 +435,67 @@ each file is visited once, so include cycles are fine."
               (rx line-start (* (in " " "\t"))
                   (group "." (+ (or (syntax word) (syntax symbol))))
                   (+ (in " " "\t"))
-                  (or "db" "dw" "dd" "dq" "dt" "rb" "rw" "rd" "rq" "rt"))
+                  (regexp (regexp-opt fasm-data-sizes 'symbols)))
               nil t)
         (push (match-string-no-properties 1) fields))
       (nreverse (delete-dups fields)))))
 
-(defconst fasm--completion-candidates
-  (delete-dups
-   (append fasm--block-opening-keywords
-           fasm--block-middle-keywords
-           fasm--block-closing-keywords
-           fasm--windows-macros
-           fasm-data-preprocessor
-           fasm-data-directives
-           fasm-data-sizes
-           fasm-data-registers
-           fasm-data-instructions))
-  "Completion candidates offered by `fasm-completion-at-point'.")
+(defconst fasm--keyword-kinds
+  (let ((kinds (make-hash-table :test #'equal)))
+    ;; Earlier groups win, so the instruction `or' isn't an operator.
+    (pcase-dolist (`(,kind . ,words)
+                   `((instruction . ,fasm-data-instructions)
+                     (register . ,fasm-data-registers)
+                     (size . ,fasm-data-sizes)
+                     (macro . ,fasm--windows-macros)
+                     (directive . ,(append fasm-data-preprocessor
+                                           fasm-data-directives
+                                           fasm--block-opening-keywords
+                                           fasm--block-middle-keywords
+                                           fasm--block-closing-keywords))))
+      (dolist (word words)
+        (unless (gethash word kinds)
+          (puthash word kind kinds))))
+    kinds)
+  "What each fasm keyword is, for completion.")
+
+(defconst fasm--company-kinds
+  '((instruction . function) (register . variable) (size . keyword)
+    (macro . macro) (directive . keyword) (symbol . constant)
+    (argument . variable) (field . field))
+  "Completion kinds, the icons corfu and company show, for each word kind.")
 
 (defun fasm-completion-at-point ()
-  "Provide completion data for FASM keywords and symbols."
-  (let ((bounds (bounds-of-thing-at-point 'symbol)))
-    (when bounds
-      (list (car bounds) (cdr bounds)
-            (delete-dups
-             (append (fasm--macro-args-at-point)
-                     (fasm--struct-fields)
-                     (fasm--buffer-symbols)
-                     fasm--completion-candidates))
-            :exclusive 'no))))
+  "Complete keywords, mnemonics, registers and symbols at point.
+Candidates carry their kind and, for instructions, their summary."
+  (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
+    (let ((kinds (make-hash-table :test #'equal)))
+      (dolist (group `((symbol . ,(fasm--buffer-symbols))
+                       (field . ,(fasm--struct-fields))
+                       (argument . ,(fasm--macro-args-at-point))))
+        (dolist (word (cdr group))
+          (puthash word (car group) kinds)))
+      (let ((kind (lambda (word)
+                    (or (gethash word kinds) (gethash word fasm--keyword-kinds))))
+            (doc (lambda (word) (cdr (assoc word fasm-data-docs)))))
+        (list (car bounds) (cdr bounds)
+              (append (hash-table-keys kinds) (hash-table-keys fasm--keyword-kinds))
+              :exclusive 'no
+              :annotation-function
+              (lambda (word) (format " %s" (funcall kind word)))
+              :company-kind
+              (lambda (word) (alist-get (funcall kind word) fasm--company-kinds))
+              :company-docsig
+              (lambda (word)
+                (when-let* ((text (funcall doc word)))
+                  (car (split-string text "\\.  "))))
+              :company-doc-buffer
+              (lambda (word)
+                (when-let* ((text (funcall doc word)))
+                  (with-current-buffer (get-buffer-create " *fasm-doc*")
+                    (erase-buffer)
+                    (insert word "\n\n" text)
+                    (current-buffer)))))))))
 
 (defun fasm--default-output-file ()
   "Infer a likely output filename for the current buffer."
@@ -483,12 +508,6 @@ each file is visited once, so include cycles are fine."
                              (concat base ".exe"))))
       (or (seq-find #'file-exists-p candidates)
           (car candidates)))))
-
-(defun fasm--output-file ()
-  "Return the preferred output filename for the current buffer."
-  (or (fasm--default-output-file)
-      (and buffer-file-name
-           (file-name-sans-extension buffer-file-name))))
 
 (defun fasm--command-string (&rest args)
   "Build a shell-safe command string from ARGS."
@@ -580,7 +599,7 @@ COMMAND may include its own fixed arguments."
   (setq-local compile-command
               (fasm--compile-command-string
                buffer-file-name
-               (fasm--output-file))))
+               (fasm--default-output-file))))
 
 (defun fasm-compile-buffer ()
   "Compile the current buffer with `fasm-command'."
@@ -597,7 +616,7 @@ COMMAND may include its own fixed arguments."
   (unless buffer-file-name
     (user-error "Buffer is not visiting a file"))
   (save-buffer)
-  (let ((output (fasm--output-file)))
+  (let ((output (fasm--default-output-file)))
     (compilation-start
      (fasm--compile-run-command-string buffer-file-name output args)
      'compilation-mode
@@ -627,7 +646,7 @@ COMMAND may include its own fixed arguments."
   (unless buffer-file-name
     (user-error "Buffer is not visiting a file"))
   (save-buffer)
-  (let ((output (fasm--output-file)))
+  (let ((output (fasm--default-output-file)))
     (fasm--start-term-command
      "*fasm-debug*"
      (fasm--compile-debug-command-string buffer-file-name output args))))
@@ -648,18 +667,6 @@ COMMAND may include its own fixed arguments."
                               (fasm--normalize-path file))
    'compilation-mode
    (lambda (_) "*fasm-objdump*")))
-
-(defun fasm-ndisasm-output (file)
-  "Run `ndisasm' on FILE in compilation mode."
-  (interactive (list (fasm--read-output-file)))
-  (unless (executable-find fasm-ndisasm-command)
-    (user-error "Cannot find %s" fasm-ndisasm-command))
-  (compilation-start
-   (format "%s -b 64 %s"
-           (shell-quote-argument fasm-ndisasm-command)
-           (shell-quote-argument (fasm--normalize-path file)))
-   'compilation-mode
-   (lambda (_) "*fasm-ndisasm*")))
 
 (defun fasm--line-only-keyword-p ()
   "Return non-nil when the current line only contains a dedenting keyword."
@@ -701,12 +708,6 @@ COMMAND may include its own fixed arguments."
 (defun fasm--xref-backend ()
   "Return the xref backend of `fasm-mode'."
   'fasm)
-
-(defun fasm--treesit-ready-p ()
-  "Return non-nil when tree-sitter support for ASM is available."
-  (and (featurep 'treesit)
-       (fboundp 'treesit-ready-p)
-       (treesit-ready-p 'asm t)))
 
 (cl-defmethod xref-backend-identifier-at-point ((_backend (eql fasm)))
   "Return the symbol at point."
@@ -862,15 +863,7 @@ real spot, so `fasm-visit-error-origin' can jump there."
           (setq other (or other (cons file number))))))
     (when (and other (not line))
       (setq message (format "%s (%s:%d)" message (car other) (cdr other))
-            line (save-excursion
-                   (goto-char (point-min))
-                   (if (re-search-forward
-                        (concat "^[ \t]*include[ \t]+['\"]\\(?:.*/\\)?"
-                                (regexp-quote (file-name-nondirectory (car other)))
-                                "['\"]")
-                        nil t)
-                       (line-number-at-pos)
-                     1))))
+            line (or (fasm--include-line-leading-to (car other)) 1)))
     (when-let* ((region (flymake-diag-region (current-buffer) (or line 1))))
       (flymake-make-diagnostic (current-buffer) (car region) (cdr region)
                                :error message))))
@@ -1025,6 +1018,12 @@ It comes from the last symbols file fasm 1 wrote for this buffer.")
 (defvar-local fasm--disassembly-address nil
   "Address the disassembly view shows.")
 
+(defvar-local fasm--disassembly-process nil
+  "Running objdump of the disassembly view.")
+
+(defvar-local fasm--listing-process nil
+  "Assembler run for the listing views, so a newer save can stop it.")
+
 (define-minor-mode fasm-disassembly-mode
   "Show the disassembly in a side window that follows point.
 Needs fasm 1 and GNU objdump.  Refreshes on save."
@@ -1139,18 +1138,27 @@ Not the margin, since Flymake uses it on terminals."
   "Assemble this buffer with a symbols file and update the listing views."
   (unless buffer-file-name
     (user-error "Buffer is not visiting a file"))
-  (fasm--assemble-copy
-   "fasm-listing" t
-   (lambda (_proc log _copy output fas)
-     (let ((listing (and (file-exists-p fas) (fasm--parse-fas fas output))))
-       (if (not (and listing (> (hash-table-count listing) 0)))
-           (message "No listing, the assembler said %s"
-                    (string-trim (or (car (last (split-string log "\n" t))) "nothing")))
-         (setq fasm--listing listing
-               fasm--disassembly-address nil)
-         (fasm--listing-show)
-         (when fasm-disassembly-mode
-           (fasm--disassemble output)))))))
+  (when (process-live-p fasm--listing-process)
+    (delete-process fasm--listing-process))
+  (setq fasm--listing-process
+        (fasm--assemble-copy
+         "fasm-listing" t
+         #'fasm--listing-update)))
+
+(defun fasm--listing-update (proc log _copy output fas)
+  "Take the listing from the run PROC with compiler LOG, OUTPUT and FAS."
+  (when (and (eq proc fasm--listing-process)
+             (eq (process-status proc) 'exit))
+    (setq fasm--listing-process nil)
+    (let ((listing (and (file-exists-p fas) (fasm--parse-fas fas output))))
+      (if (not (and listing (> (hash-table-count listing) 0)))
+          (message "No listing, the assembler said %s"
+                   (string-trim (or (car (last (split-string log "\n" t))) "nothing")))
+        (setq fasm--listing listing
+              fasm--disassembly-address nil)
+        (fasm--listing-show)
+        (when fasm-disassembly-mode
+          (fasm--disassemble output))))))
 
 (defun fasm--objdump-regions (file)
   "Return objdump argument lists for the parts of FILE the listing covers.
@@ -1189,6 +1197,8 @@ real address, so files with no section headers work too.  Headers from
   "Disassemble OUTPUT into the disassembly view of this buffer."
   (let ((file (concat output ".dis"))
         (buffer (get-buffer-create (format "*fasm-disassembly %s*" (buffer-name)))))
+    (when (process-live-p fasm--disassembly-process)
+      (delete-process fasm--disassembly-process))
     ;; Keep the output past the cleanup of `fasm--assemble-copy'.
     (rename-file output file t)
     (setq fasm--disassembly-buffer buffer)
@@ -1201,20 +1211,34 @@ real address, so files with no section headers work too.  Headers from
 
 (defun fasm--objdump-next (source buffer file regions)
   "Disassemble the first of REGIONS of FILE into BUFFER, then the rest.
-SOURCE is the buffer the view follows."
-  (if regions
-      (make-process
-       :name "fasm-objdump" :buffer buffer :noquery t :connection-type 'pipe
-       :command (append (split-string-and-unquote fasm-objdump-command) (car regions))
-       :sentinel (lambda (proc _event)
-                   (when (memq (process-status proc) '(exit signal))
-                     (fasm--objdump-next source buffer file (cdr regions)))))
-    (ignore-errors (delete-file file))
-    (with-current-buffer buffer
-      (special-mode))
+SOURCE is the buffer the view follows.  FILE is deleted at the end, or
+when objdump can't start."
+  (let ((process
+         (and regions
+              (condition-case err
+                  (make-process
+                   :name "fasm-objdump" :buffer buffer :noquery t :connection-type 'pipe
+                   :command (append (split-string-and-unquote fasm-objdump-command)
+                                    (car regions))
+                   :sentinel
+                   (lambda (proc _event)
+                     (pcase (process-status proc)
+                       ('exit (fasm--objdump-next source buffer file (cdr regions)))
+                       ('signal (ignore-errors (delete-file file))))))
+                (error
+                 (with-current-buffer buffer
+                   (insert (error-message-string err) "\n"))
+                 nil)))))
     (when (buffer-live-p source)
       (with-current-buffer source
-        (fasm--disassembly-follow)))))
+        (setq fasm--disassembly-process process)))
+    (unless process
+      (ignore-errors (delete-file file))
+      (with-current-buffer buffer
+        (special-mode))
+      (when (buffer-live-p source)
+        (with-current-buffer source
+          (fasm--disassembly-follow))))))
 
 (defun fasm--disassembly-follow ()
   "Show the instruction of the current line in the disassembly view."
@@ -1261,20 +1285,6 @@ SOURCE is the buffer the view follows."
                   (rx (group (* (in " " "\t"))) ";")
                   1 1 t)))
 
-(defun fasm--buffer-is-fasm-p ()
-  "Return non-nil when the current buffer looks like FASM source."
-  (save-excursion
-    (goto-char (point-min))
-    (let ((case-fold-search t))
-      (re-search-forward
-       (rx line-start
-           (* (in " " "\t"))
-           (or (seq "format" (+ (in " " "\t"))
-                    (or "ELF" "PE" "MZ" "COFF" "MS" "binary"))
-               (seq "include" (+ (in " " "\t")) (in "'\""))))
-       (min (point-max) (+ (point-min) 2048))
-       t))))
-
 (defun fasm--setup-hideshow ()
   "Configure block folding for the current FASM buffer."
   (let ((start (concat "^[ \t]*" (regexp-opt fasm--block-opening-keywords 'symbols)))
@@ -1286,35 +1296,9 @@ SOURCE is the buffer the view follows."
           (setq-local hs-c-start-regexp ";")
           (setq-local hs-forward-sexp-function #'fasm-forward-sexp))
       (with-suppressed-warnings ((obsolete hs-special-modes-alist))
-        (dolist (mode '(fasm-mode fasm-ts-mode))
-          (unless (assoc mode hs-special-modes-alist)
-            (add-to-list 'hs-special-modes-alist
-                         `(,mode ,start ,end ";" fasm-forward-sexp nil))))))))
-
-(defun fasm-ts-imenu-create-index ()
-  "Create an imenu index from the current tree-sitter parse."
-  (when (fasm--treesit-ready-p)
-    (let* ((parser (car (treesit-parser-list)))
-           (root (and parser (treesit-parser-root-node parser)))
-           sections labels)
-      (when root
-        (dolist (child (treesit-node-children root))
-          (pcase (treesit-node-type child)
-                      ("label"
-                       (push (cons (string-trim (treesit-node-text child t) ":" ":")
-                                   (treesit-node-start child))
-                             labels))
-                      ("instruction"
-                       (let ((text (treesit-node-text child t)))
-                         (when (string-match
-                                (rx bos "section" (+ space) (group (+ (not space))))
-                                text)
-                           (push (cons (match-string 1 text)
-                                       (treesit-node-start child))
-                                 sections)))))))
-      (delq nil
-            (list (when sections (cons "Sections" (nreverse sections)))
-                  (when labels (cons "Labels" (nreverse labels))))))))
+        (unless (assoc 'fasm-mode hs-special-modes-alist)
+          (add-to-list 'hs-special-modes-alist
+                       `(fasm-mode ,start ,end ";" fasm-forward-sexp nil)))))))
 
 (defun fasm-forward-sexp (&optional arg)
   "Move forward over one FASM block, or ARG of them.
@@ -1344,8 +1328,21 @@ block, move past its end."
 (add-to-list 'auto-mode-alist '("\\.fasm\\'" . fasm-mode))
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.inc\\'" . fasm-mode))
+;; The check sits in the autoloads, so other files don't load the mode.
 ;;;###autoload
-(add-to-list 'magic-mode-alist '(fasm--buffer-is-fasm-p . fasm-mode))
+(defalias 'fasm-source-p
+  (lambda ()
+    (save-excursion
+      (goto-char (point-min))
+      (let ((case-fold-search t))
+        (re-search-forward
+         (concat "^[ \t]*\\(?:format[ \t]+\\(?:ELF\\|PE\\|MZ\\|COFF\\|MS\\|binary\\)"
+                 "\\|include[ \t]+['\"]\\)")
+         (min (point-max) (+ (point-min) 2048))
+         t))))
+  "Return non-nil when the current buffer looks like FASM source.")
+;;;###autoload
+(add-to-list 'magic-mode-alist '(fasm-source-p . fasm-mode))
 
 (add-to-list 'compilation-error-regexp-alist-alist
              '(fasm "^\\([^:\n]+\\):?[[:space:]]*\\[\\([0-9]+\\)\\]:[[:space:]]*\\(?:error:\\|warning:\\)?[[:space:]]*\\(.*\\)$" 1 2 nil 2))
@@ -1379,32 +1376,14 @@ block, move past its end."
   (setq-local end-of-defun-function #'fasm-end-of-defun)
   (add-hook 'post-self-insert-hook #'fasm--post-self-insert-electric-indent nil t)
   (add-hook 'kill-buffer-hook #'fasm--flymake-cancel nil t)
-  (when fasm-enable-flymake
+  ;; Includes use names from the file that includes them, so skip them.
+  (when (and fasm-enable-flymake
+             (not (and buffer-file-name
+                       (string-suffix-p ".inc" buffer-file-name t))))
     (add-hook 'flymake-diagnostic-functions #'fasm-flymake-backend nil t)
     (flymake-mode 1))
   (when buffer-file-name
     (fasm-set-compile-command)))
-
-;;;###autoload
-(define-derived-mode fasm-ts-mode fasm-mode "Fasm[TS]"
-  "Tree-sitter powered major mode for editing FASM assembly."
-  (unless (fasm--treesit-ready-p)
-    (user-error "Tree-sitter grammar for asm is not available"))
-  (treesit-parser-create 'asm)
-  (setq-local treesit-font-lock-settings fasm--treesit-font-lock-settings)
-  (setq-local treesit-font-lock-feature-list
-              '((label string constant)
-                (keyword variable bracket)))
-  (setq-local treesit-simple-indent-rules fasm--treesit-indent-rules)
-  (setq-local indent-line-function #'treesit-indent)
-  (setq-local treesit-defun-type-regexp (rx (or "label" "instruction" "meta")))
-  (setq-local imenu-create-index-function #'fasm-ts-imenu-create-index)
-  (treesit-major-mode-setup))
-
-(when (and (boundp 'major-mode-remap-alist)
-           (fasm--treesit-ready-p))
-  (add-to-list 'major-mode-remap-alist
-               '(fasm-mode . fasm-ts-mode)))
 
 (provide 'fasm-mode)
 ;;; fasm-mode.el ends here

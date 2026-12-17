@@ -90,6 +90,28 @@
       (should (assoc "Macros" index))
       (should (assoc "Structures" index)))))
 
+(ert-deftest fasm-test-imenu-separates-local-labels-and-finds-all-fields ()
+  (with-temp-buffer
+    (insert "start:\n.loop:\n.name du 'x'\n")
+    (fasm-mode)
+    (let ((index (imenu--make-index-alist t)))
+      (should (equal (mapcar #'car (cdr (assoc "Labels" index))) '("start")))
+      (should (assoc ".name" (cdr (assoc "Fields" index)))))))
+
+(ert-deftest fasm-test-completion-tells-what-each-word-is ()
+  (with-temp-buffer
+    (insert "SIZE = 4\nmacro m arg {\n  m\n}\n")
+    (fasm-mode)
+    (search-backward "m\n")
+    (forward-char)
+    (pcase-let* ((`(,_ ,_ ,_ . ,props) (fasm-completion-at-point))
+                 (annotate (plist-get props :annotation-function))
+                 (kind (plist-get props :company-kind)))
+      (should (equal (mapcar annotate '("mov" "rax" "SIZE" "arg" "invoke"))
+                     '(" instruction" " register" " symbol" " argument" " macro")))
+      (should (eq (funcall kind "rax") 'variable))
+      (should (string-prefix-p "Move" (funcall (plist-get props :company-docsig) "mov"))))))
+
 (ert-deftest fasm-test-completion-offers-keywords ()
   (with-temp-buffer
     (insert "vm")
@@ -202,13 +224,24 @@
 (ert-deftest fasm-test-buffer-detection-matches-fasm-directives ()
   (with-temp-buffer
     (insert "format ELF64 executable\nentry _start\n")
-    (should (fasm--buffer-is-fasm-p))))
+    (should (fasm-source-p))))
 
 (ert-deftest fasm-test-buffer-detection-ignores-other-languages ()
   (dolist (text '("CC=cc\ninclude config.mk\n" "formatted = 1\n" "Section one\n"))
     (with-temp-buffer
       (insert text)
-      (should-not (fasm--buffer-is-fasm-p)))))
+      (should-not (fasm-source-p)))))
+
+(ert-deftest fasm-test-autoloads-carry-the-source-check ()
+  ;; magic-mode-alist runs it for every file, before the mode is loaded.
+  (let* ((dir (make-temp-file "fasm-autoloads" t))
+         (file (expand-file-name "loaddefs.el" dir)))
+    (unwind-protect
+        (with-temp-buffer
+          (loaddefs-generate (expand-file-name "../.." fasm-test--data) file)
+          (insert-file-contents file)
+          (should (search-forward "(defalias 'fasm-source-p (lambda" nil t)))
+      (delete-directory dir t))))
 
 (ert-deftest fasm-test-flymake-parses-fasm-output ()
   (with-temp-buffer
@@ -316,38 +349,13 @@
 (ert-deftest fasm-test-default-output-file-falls-back-to-basename ()
   (with-temp-buffer
     (setq buffer-file-name "/tmp/input.asm")
-    (should (equal (fasm--default-output-file) "/tmp/input"))
-    (should (equal (fasm--output-file) "/tmp/input"))))
+    (should (equal (fasm--default-output-file) "/tmp/input"))))
 
 (ert-deftest fasm-test-highlights-struct-fields-and-placeholders ()
   (should (eq (fasm-test--face-at ".field dd ?\n" ".field")
               'font-lock-variable-name-face))
   (should (eq (fasm-test--face-at ".field dd ?\n" "?")
               'fasm-constant)))
-
-(ert-deftest fasm-test-treesit-mode-available-when-grammar-installed ()
-  (skip-unless (and (featurep 'treesit)
-                    (fboundp 'treesit-ready-p)
-                    (treesit-ready-p 'asm t)))
-  (with-temp-buffer
-    (insert "_start:\n  mov rax, 60\n")
-    (fasm-ts-mode)
-    (font-lock-ensure)
-    (goto-char (point-min))
-    (search-forward "_start")
-    (should (eq (get-text-property (1- (point)) 'face)
-                'fasm-label))))
-
-(ert-deftest fasm-test-treesit-imenu-index-finds-labels ()
-  (skip-unless (and (featurep 'treesit)
-                    (fboundp 'treesit-ready-p)
-                    (treesit-ready-p 'asm t)))
-  (with-temp-buffer
-    (insert "section '.text' code\n_start:\n  syscall\n")
-    (fasm-ts-mode)
-    (let ((index (fasm-ts-imenu-create-index)))
-      (should (assoc "Sections" index))
-      (should (assoc "Labels" index)))))
 
 (ert-deftest fasm-test-recursive-includes-complete-and-navigate ()
   (let* ((dir (make-temp-file "fasm-includes-" t))
@@ -391,16 +399,6 @@
             (should-not (member "OLD" (fasm--buffer-symbols)))))
       (kill-buffer buffer)
       (delete-directory dir t))))
-
-(ert-deftest fasm-test-tree-sitter-remap-requires-grammar ()
-  (dolist (available '(nil t))
-    (let ((major-mode-remap-alist nil)
-          (features (cons 'treesit features)))
-      (cl-letf (((symbol-function 'treesit-ready-p)
-                 (lambda (&rest _) available)))
-        (load (expand-file-name "fasm-mode.el" default-directory) nil t))
-      (should (eq (alist-get 'fasm-mode major-mode-remap-alist)
-                  (and available 'fasm-ts-mode))))))
 
 (ert-deftest fasm-test-flymake-process-isolation-and-diagnostics ()
   (let* ((dir (make-temp-file "fasm-check-" t))
@@ -484,4 +482,58 @@
       (should (equal (fasm--syscall-at-point) (cadr case))))))
 
 (provide 'fasm-mode-test)
+;; Two include levels, main.asm -> a.inc -> b.inc.
+(defmacro fasm-test--with-includes (&rest body)
+  "Run BODY in main.asm of a temporary project with nested includes."
+  `(let ((dir (make-temp-file "fasm-inc" t)))
+     (unwind-protect
+         (progn
+           (with-temp-file (expand-file-name "a.inc" dir) (insert "include 'b.inc'\n"))
+           (with-temp-file (expand-file-name "b.inc" dir) (insert "B = 1\n"))
+           (with-temp-buffer
+             (insert "format ELF64\nnop\ninclude 'a.inc'\n")
+             (setq default-directory (file-name-as-directory dir))
+             (set-syntax-table fasm-mode-syntax-table)
+             ,@body))
+       (delete-directory dir t))))
+
+(ert-deftest fasm-test-include-walk-leaves-no-modified-buffers ()
+  (fasm-test--with-includes
+   (let (modified)
+     (fasm--map-source-buffers (lambda () (push (buffer-modified-p) modified)))
+     (should (equal modified '(nil nil t))))))
+
+(ert-deftest fasm-test-flymake-places-nested-include-errors ()
+  (fasm-test--with-includes
+   (let ((diag (car (fasm--flymake-diagnostics
+                     (concat dir "/b.inc [1]:\nB = 1\nerror: symbol already defined.\n")
+                     "main.asm"))))
+     (should (= (line-number-at-pos (flymake-diagnostic-beg diag)) 3)))))
+
+(ert-deftest fasm-test-objdump-regions-skip-headers ()
+  (with-temp-buffer
+    (insert-file-contents (expand-file-name "listing.asm" fasm-test--data))
+    (setq fasm--listing (fasm--parse-fas (expand-file-name "listing.fas" fasm-test--data)
+                                         (expand-file-name "listing" fasm-test--data)))
+    (should (equal (fasm--objdump-regions "out")
+                   '(("-D" "-b" "binary" "-M" "intel" "-m" "i386:x86-64"
+                      "--adjust-vma=0x400000" "--start-address=0x400078"
+                      "--stop-address=0x40008b" "out"))))))
+
+(ert-deftest fasm-test-missing-objdump-cleans-up ()
+  (let ((file (make-temp-file "fasm-dis"))
+        (fasm-objdump-command "fasm-test-no-such-objdump"))
+    (with-temp-buffer
+      (fasm--objdump-next nil (current-buffer) file '(("x")))
+      (should-not (file-exists-p file))
+      (should (string-match-p "no-such-objdump" (buffer-string))))))
+
+(ert-deftest fasm-test-no-flymake-in-includes ()
+  (let ((buffer (find-file-noselect (expand-file-name "x.inc" temporary-file-directory))))
+    (unwind-protect
+        (with-current-buffer buffer
+          (fasm-mode)
+          (should-not flymake-mode))
+      (kill-buffer buffer))))
+
 ;;; fasm-mode-test.el ends here
