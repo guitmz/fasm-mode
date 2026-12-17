@@ -1,0 +1,487 @@
+;;; fasm-mode-test.el --- Tests for fasm-mode -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Tests for fasm-mode.
+
+;;; Code:
+
+(require 'ert)
+(require 'flymake)
+(require 'fasm-mode)
+
+(defconst fasm-test--data
+  (expand-file-name "data" (file-name-directory (or load-file-name buffer-file-name)))
+  "Directory of test fixtures.")
+
+(defun fasm-test--face-at (content needle)
+  "Return the font-lock face applied to NEEDLE within CONTENT."
+  (with-temp-buffer
+    (insert content)
+    (fasm-mode)
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (search-forward needle)
+    (get-text-property (1- (point)) 'face)))
+
+(ert-deftest fasm-test-highlights-struc-name ()
+  (should (eq (fasm-test--face-at "struc IMAGE_HEADER\n" "IMAGE_HEADER")
+              'fasm-label)))
+
+(ert-deftest fasm-test-highlights-underscore-labels ()
+  (should (eq (fasm-test--face-at "_start:\n" "_start")
+              'fasm-label)))
+
+(ert-deftest fasm-test-highlights-zmm-registers ()
+  (should (eq (fasm-test--face-at "vmovdqa64 zmm0, zmm1\n" "zmm0")
+              'fasm-register)))
+
+(ert-deftest fasm-test-highlights-newer-vector-instructions ()
+  (should (eq (fasm-test--face-at "vmovdqa64 zmm0, zmm1\n" "vmovdqa64")
+              'fasm-instruction))
+  (should (eq (fasm-test--face-at "vpternlogd zmm0, zmm1, zmm2, 0\n" "vpternlogd")
+              'fasm-instruction)))
+
+(ert-deftest fasm-test-indent-is-idempotent ()
+  (with-temp-buffer
+    (insert "  mov eax, 1\n  add ebx, 2")
+    (fasm-mode)
+    (goto-char (point-max))
+    (beginning-of-line)
+    (fasm-indent-line)
+    (should (equal (buffer-string)
+                   "  mov eax, 1\n  add ebx, 2"))))
+
+(ert-deftest fasm-test-indent-after-if-block ()
+  (with-temp-buffer
+    (insert "if defined FOO\nmov eax, 1")
+    (fasm-mode)
+    (goto-char (point-max))
+    (beginning-of-line)
+    (fasm-indent-line)
+    (should (equal (buffer-string)
+                   "if defined FOO\n  mov eax, 1"))))
+
+(ert-deftest fasm-test-dedent-end-keyword ()
+  (with-temp-buffer
+    (insert "if defined FOO\n  mov eax, 1\n  end")
+    (fasm-mode)
+    (goto-char (point-max))
+    (beginning-of-line)
+    (fasm-indent-line)
+    (should (equal (buffer-string)
+                   "if defined FOO\n  mov eax, 1\nend"))))
+
+(ert-deftest fasm-test-highlights-include-target ()
+  (should (eq (fasm-test--face-at "include 'win32a.inc'\n" "'win32a.inc'")
+              'font-lock-string-face)))
+
+(ert-deftest fasm-test-highlights-equ-definition-name ()
+  (should (eq (fasm-test--face-at "STDOUT equ -11\n" "STDOUT")
+              'fasm-constant)))
+
+(ert-deftest fasm-test-imenu-finds-top-level-constructs ()
+  (with-temp-buffer
+    (insert "section '.text' code readable executable\n_start:\nmacro M arg\nstruc HDR\n")
+    (fasm-mode)
+    (let ((index (imenu--make-index-alist t)))
+      (should (assoc "Sections" index))
+      (should (assoc "Labels" index))
+      (should (assoc "Macros" index))
+      (should (assoc "Structures" index)))))
+
+(ert-deftest fasm-test-completion-offers-keywords ()
+  (with-temp-buffer
+    (insert "vm")
+    (fasm-mode)
+    (let* ((completion (fasm-completion-at-point))
+           (table (nth 2 completion))
+           (candidates (all-completions "vm" table)))
+      (should (member "vmovdqa64" candidates)))))
+
+(ert-deftest fasm-test-completion-includes-buffer-symbols ()
+  (with-temp-buffer
+    (insert "STDOUT equ -11\nSTD")
+    (fasm-mode)
+    (let* ((completion (fasm-completion-at-point))
+           (table (nth 2 completion))
+           (candidates (all-completions "STD" table)))
+      (should (member "STDOUT" candidates)))))
+
+(ert-deftest fasm-test-completion-includes-macro-locals ()
+  (with-temp-buffer
+    (insert "macro M arg1, arg2\n  local .loop, temp\n  te\nend macro\n")
+    (fasm-mode)
+    (goto-char (point-min))
+    (search-forward "te")
+    (let* ((completion (fasm-completion-at-point))
+           (table (nth 2 completion))
+           (candidates (all-completions "te" table)))
+      (should (member "temp" candidates)))))
+
+(ert-deftest fasm-test-xref-finds-label-definitions ()
+  (with-temp-buffer
+    (insert "_start:\n  jmp _start\n")
+    (fasm-mode)
+    (let ((defs (xref-backend-definitions 'fasm "_start")))
+      (should (= (length defs) 1)))))
+
+(ert-deftest fasm-test-xref-finds-local-label-definitions ()
+  (with-temp-buffer
+    (insert "_start:\n  .loop:\n  jmp .loop\nnext:\n  .loop:\n")
+    (fasm-mode)
+    (goto-char (point-min))
+    (search-forward "jmp .loop")
+    (let ((defs (xref-backend-definitions 'fasm ".loop")))
+      (should (= (length defs) 1)))))
+
+(ert-deftest fasm-test-electric-indent-dedents-end ()
+  (with-temp-buffer
+    (insert "if defined FOO\n  mov eax, 1\n  en")
+    (fasm-mode)
+    (setq last-command-event ?d)
+    (goto-char (point-max))
+    (insert "d")
+    (fasm--post-self-insert-electric-indent)
+    (should (equal (buffer-string)
+                   "if defined FOO\n  mov eax, 1\nend"))))
+
+(ert-deftest fasm-test-indents-fasm1-brace-macro ()
+  (with-temp-buffer
+    (insert "macro foo\n{\nnop\n}")
+    (fasm-mode)
+    (indent-region (point-min) (point-max))
+    (should (equal (buffer-string) "macro foo\n{\n  nop\n}"))))
+
+(ert-deftest fasm-test-forward-sexp-skips-fasm1-brace-macro ()
+  (with-temp-buffer
+    (insert "macro foo {\n  nop\n}\nif 1\nend if\n")
+    (fasm-mode)
+    (goto-char (point-min))
+    (fasm-forward-sexp)
+    (should (= (line-number-at-pos) 3))))
+
+(ert-deftest fasm-test-current-defun-finds-label ()
+  (with-temp-buffer
+    (insert "section '.text' code\n_start:\n  mov eax, 1\n")
+    (fasm-mode)
+    (goto-char (point-max))
+    (should (equal (fasm-current-defun) "_start"))))
+
+(ert-deftest fasm-test-eldoc-returns-instruction-doc ()
+  (with-temp-buffer
+    (insert "mov eax, 1")
+    (fasm-mode)
+    (goto-char (point-min))
+    (should (string-match-p "mov  Move\\.  r8, imm8"
+                            (fasm-eldoc-function)))))
+
+(ert-deftest fasm-test-eldoc-returns-macro-arg-doc ()
+  (with-temp-buffer
+    (insert "macro M value\n  mov eax, value\nend macro\nmov ebx, value\n")
+    (fasm-mode)
+    (goto-char (point-min))
+    (search-forward "value")
+    (search-forward "value")
+    (should (string-match-p "macro argument"
+                            (fasm-eldoc-function)))
+    (search-forward "value")
+    (should-not (fasm-eldoc-function))))
+
+(ert-deftest fasm-test-align-comments-keeps-comment-column ()
+  (with-temp-buffer
+    (insert "mov eax, 1 ; one\nadd ebx, 2      ; two\n")
+    (fasm-align-comments (point-min) (point-max))
+    (goto-char (point-min))
+    (search-forward ";")
+    (let ((first-column (1- (current-column))))
+      (forward-line 1)
+      (search-forward ";")
+      (should (= first-column (1- (current-column)))))))
+
+(ert-deftest fasm-test-buffer-detection-matches-fasm-directives ()
+  (with-temp-buffer
+    (insert "format ELF64 executable\nentry _start\n")
+    (should (fasm--buffer-is-fasm-p))))
+
+(ert-deftest fasm-test-buffer-detection-ignores-other-languages ()
+  (dolist (text '("CC=cc\ninclude config.mk\n" "formatted = 1\n" "Section one\n"))
+    (with-temp-buffer
+      (insert text)
+      (should-not (fasm--buffer-is-fasm-p)))))
+
+(ert-deftest fasm-test-flymake-parses-fasm-output ()
+  (with-temp-buffer
+    (insert "format ELF64\nmacro foo {\n mov eax\n}\nnop\nfoo\n")
+    (let ((diag (car (fasm--flymake-diagnostics
+                      "flat assembler  version 1.73.32\n/tmp/n.asm [6]:\nfoo\n/tmp/n.asm [3] foo [1]:\n mov eax\nprocessed: mov eax\nerror: invalid operand.\n"
+                      "n.asm"))))
+      (should (equal (flymake-diagnostic-text diag) "invalid operand."))
+      (should (= (line-number-at-pos (flymake-diagnostic-beg diag)) 6)))))
+
+(ert-deftest fasm-test-flymake-places-include-errors-on-include-line ()
+  (with-temp-buffer
+    (insert "format ELF64\ninclude 'lib/macros.inc'\n")
+    (let ((diag (car (fasm--flymake-diagnostics
+                      "lib/macros.inc [3]:\nmov eax\nprocessed: mov eax\nerror: invalid operand.\n"
+                      "main.asm"))))
+      (should (equal (flymake-diagnostic-text diag)
+                     "invalid operand. (lib/macros.inc:3)"))
+      (should (= (line-number-at-pos (flymake-diagnostic-beg diag)) 2)))))
+
+(ert-deftest fasm-test-flymake-parses-every-fasmg-error ()
+  (with-temp-buffer
+    (insert "nop\nmov eax\nfoo 1\n")
+    (let ((diags (fasm--flymake-diagnostics
+                  "flat assembler  version g.l8vn\nt.asm [2]:\n\tmov eax\nProcessed: mov eax\nError: invalid argument.\nt.asm [3] macro foo [2]:\n\tbar\nProcessed: bar\nError: illegal instruction.\n"
+                  "t.asm")))
+      (should (equal (mapcar #'flymake-diagnostic-text diags)
+                     '("invalid argument." "illegal instruction.")))
+      (should (equal (mapcar (lambda (d) (line-number-at-pos (flymake-diagnostic-beg d))) diags)
+                     '(2 3))))))
+
+(ert-deftest fasm-test-compile-command-is-buffer-local ()
+  (with-temp-buffer
+    (setq buffer-file-name "/tmp/example.asm")
+    (fasm-mode)
+    (should (string-match-p "fasm"
+                            compile-command))
+    (should (string-match-p "example\\.asm"
+                            compile-command))
+    (should (string-match-p "/tmp/example"
+                            compile-command))
+    (should (string-match-p "/tmp/example\\.asm /tmp/example"
+                            compile-command))
+    (should (string-match-p "chmod \\+x /tmp/example"
+                            compile-command))))
+
+(ert-deftest fasm-test-compile-run-command-string-chains-compile-and-run ()
+  (let ((fasm-command "/tmp/fasm"))
+    (should (equal (fasm--compile-run-command-string "/tmp/in.asm" "/tmp/in" "a b")
+                   "/tmp/fasm /tmp/in.asm /tmp/in && chmod +x /tmp/in && exec /tmp/in a b"))))
+
+(ert-deftest fasm-test-compile-run-command-string-uses-subcommands ()
+  (let ((fasm-command "/tmp/fasm-wrapper")
+        (fasm-command-uses-subcommands t))
+    (should (equal (fasm--compile-run-command-string "/tmp/in.asm" "/tmp/in" "a b")
+                   "/tmp/fasm-wrapper build /tmp/in.asm /tmp/in && chmod +x /tmp/in && /tmp/fasm-wrapper run /tmp/in -- a b"))))
+
+(ert-deftest fasm-test-compile-debug-command-string-chains-compile-and-debug ()
+  (let ((fasm-command "/tmp/fasm")
+        (fasm-debugger-command "gdb --args"))
+    (should (equal (fasm--compile-debug-command-string "/tmp/in.asm" "/tmp/in" "arg")
+                   "/tmp/fasm /tmp/in.asm /tmp/in && chmod +x /tmp/in && gdb --args /tmp/in arg"))))
+
+(ert-deftest fasm-test-compile-command-string-keeps-explicit-nondefault-output ()
+  (let ((fasm-command "/tmp/fasm"))
+    (should (equal (fasm--compile-command-string "/tmp/in.asm" "/tmp/in.bin")
+                   "/tmp/fasm /tmp/in.asm /tmp/in.bin && chmod +x /tmp/in.bin"))))
+
+(ert-deftest fasm-test-compile-command-string-uses-build-subcommand ()
+  (let ((fasm-command "/tmp/fasm-wrapper")
+        (fasm-command-uses-subcommands t))
+    (should (equal (fasm--compile-command-string "/tmp/in.asm" "/tmp/in")
+                   "/tmp/fasm-wrapper build /tmp/in.asm /tmp/in && chmod +x /tmp/in"))))
+
+(ert-deftest fasm-test-run-output-command-string-expands-tilde ()
+  (should (equal (fasm--run-output-command-string "~/tmp/out" "")
+                 (format "exec %s"
+                         (expand-file-name "~/tmp/out")))))
+
+(ert-deftest fasm-test-run-output-command-string-uses-local-exec ()
+  (should (equal (fasm--run-output-command-string "/tmp/out" "arg")
+                 "exec /tmp/out arg")))
+
+(ert-deftest fasm-test-debug-output-command-string-defaults-to-debugger ()
+  (let ((fasm-debugger-command "gdb --args"))
+    (should (equal (fasm--debug-output-command-string "/tmp/out" "arg")
+                   "gdb --args /tmp/out arg"))))
+
+(ert-deftest fasm-test-normalize-path-expands-tilde ()
+  (should (equal (fasm--normalize-path "~/tmp/out")
+                 (expand-file-name "~/tmp/out"))))
+
+(ert-deftest fasm-test-default-output-file-prefers-known-extensions ()
+  (let ((temp-dir (make-temp-file "fasm-out" t)))
+    (unwind-protect
+        (let* ((source (expand-file-name "demo.asm" temp-dir))
+               (output (expand-file-name "demo.bin" temp-dir)))
+          (with-temp-file source (insert "format binary"))
+          (with-temp-file output (insert "bin"))
+          (with-temp-buffer
+            (setq buffer-file-name source)
+            (should (equal (fasm--default-output-file) output))))
+      (delete-directory temp-dir t))))
+
+(ert-deftest fasm-test-default-output-file-falls-back-to-basename ()
+  (with-temp-buffer
+    (setq buffer-file-name "/tmp/input.asm")
+    (should (equal (fasm--default-output-file) "/tmp/input"))
+    (should (equal (fasm--output-file) "/tmp/input"))))
+
+(ert-deftest fasm-test-highlights-struct-fields-and-placeholders ()
+  (should (eq (fasm-test--face-at ".field dd ?\n" ".field")
+              'font-lock-variable-name-face))
+  (should (eq (fasm-test--face-at ".field dd ?\n" "?")
+              'fasm-constant)))
+
+(ert-deftest fasm-test-treesit-mode-available-when-grammar-installed ()
+  (skip-unless (and (featurep 'treesit)
+                    (fboundp 'treesit-ready-p)
+                    (treesit-ready-p 'asm t)))
+  (with-temp-buffer
+    (insert "_start:\n  mov rax, 60\n")
+    (fasm-ts-mode)
+    (font-lock-ensure)
+    (goto-char (point-min))
+    (search-forward "_start")
+    (should (eq (get-text-property (1- (point)) 'face)
+                'fasm-label))))
+
+(ert-deftest fasm-test-treesit-imenu-index-finds-labels ()
+  (skip-unless (and (featurep 'treesit)
+                    (fboundp 'treesit-ready-p)
+                    (treesit-ready-p 'asm t)))
+  (with-temp-buffer
+    (insert "section '.text' code\n_start:\n  syscall\n")
+    (fasm-ts-mode)
+    (let ((index (fasm-ts-imenu-create-index)))
+      (should (assoc "Sections" index))
+      (should (assoc "Labels" index)))))
+
+(ert-deftest fasm-test-recursive-includes-complete-and-navigate ()
+  (let* ((dir (make-temp-file "fasm-includes-" t))
+         (header (expand-file-name "header.inc" dir))
+         (nested (expand-file-name "nested.inc" dir))
+         (fasm-enable-flymake nil))
+    (unwind-protect
+        (progn
+          (with-temp-file header
+            (insert "include 'nested.inc'\nVALUE equ 42\n"))
+          (with-temp-file nested
+            (insert "include 'header.inc'\nhelper:\n"))
+          (with-temp-buffer
+            (setq buffer-file-name (expand-file-name "main.asm" dir))
+            (insert "include 'missing.inc'\ninclude 'header.inc'\nVAL")
+            (fasm-mode)
+            (let* ((completion (fasm-completion-at-point))
+                   (defs (xref-backend-definitions 'fasm "VALUE"))
+                   (location (xref-item-location (car defs))))
+              (should (member "VALUE" (all-completions "VAL" (nth 2 completion))))
+              (should (= (length defs) 1))
+              (should (equal (xref-file-location-file location) header))
+              (should (= (xref-file-location-line location) 2))
+              (should (= (length (xref-backend-apropos 'fasm "helper")) 1)))))
+      (delete-directory dir t))))
+
+(ert-deftest fasm-test-include-path-and-unsaved-header ()
+  (let* ((dir (make-temp-file "fasm-include-path-" t))
+         (header (expand-file-name "shared.inc" dir))
+         (fasm-include-path (list dir))
+         (buffer (generate-new-buffer " *fasm-header-test*")))
+    (unwind-protect
+        (progn
+          (with-temp-file header (insert "OLD equ 1\n"))
+          (with-current-buffer buffer
+            (setq buffer-file-name header)
+            (insert "NEW equ 2\n"))
+          (with-temp-buffer
+            (insert "include 'shared.inc'\n")
+            (should (member "NEW" (fasm--buffer-symbols)))
+            (should-not (member "OLD" (fasm--buffer-symbols)))))
+      (kill-buffer buffer)
+      (delete-directory dir t))))
+
+(ert-deftest fasm-test-tree-sitter-remap-requires-grammar ()
+  (dolist (available '(nil t))
+    (let ((major-mode-remap-alist nil)
+          (features (cons 'treesit features)))
+      (cl-letf (((symbol-function 'treesit-ready-p)
+                 (lambda (&rest _) available)))
+        (load (expand-file-name "fasm-mode.el" default-directory) nil t))
+      (should (eq (alist-get 'fasm-mode major-mode-remap-alist)
+                  (and available 'fasm-ts-mode))))))
+
+(ert-deftest fasm-test-flymake-process-isolation-and-diagnostics ()
+  (let* ((dir (make-temp-file "fasm-check-" t))
+         (script (expand-file-name "compiler.sh" dir))
+         (fasm-command (concat "sh " (shell-quote-argument script) " --fixed"))
+         (fasm-command-uses-subcommands t)
+         (first (generate-new-buffer " *fasm-first*"))
+         (second (generate-new-buffer " *fasm-second*"))
+         first-reports second-reports old-process first-process second-process)
+    (unwind-protect
+        (progn
+          (with-temp-file script
+            (insert "test \"$1\" = --fixed || exit 1\ntest \"$2\" = build || exit 1\nsleep 0.1\nprintf '%s [1]:\\nerror: test diagnostic\\n' \"$3\"\n"))
+          (with-current-buffer first
+            (setq buffer-file-name (expand-file-name "first.asm" dir))
+            (insert "mov eax, 1\n")
+            (fasm-flymake-backend (lambda (diags) (push diags first-reports)))
+            (setq old-process fasm--flymake-process)
+            (fasm-flymake-backend (lambda (diags) (push diags first-reports)))
+            (setq first-process fasm--flymake-process))
+          (with-current-buffer second
+            (setq buffer-file-name (expand-file-name "second.asm" dir))
+            (insert "mov ebx, 2\n")
+            (fasm-flymake-backend (lambda (diags) (push diags second-reports)))
+            (setq second-process fasm--flymake-process))
+          (should-not (process-live-p old-process))
+          (should (process-live-p first-process))
+          (let ((deadline (+ (float-time) 5)))
+            (while (and (< (float-time) deadline)
+                        (or (not first-reports) (not second-reports)))
+              (accept-process-output nil 0.05)))
+          (should (= (length first-reports) 1))
+          (should (= (length second-reports) 1))
+          (should (eq (flymake-diagnostic-buffer (caar first-reports)) first))
+          (should (eq (flymake-diagnostic-buffer (caar second-reports)) second))
+          (should (equal (flymake-diagnostic-text (caar first-reports))
+                         "test diagnostic"))
+          (should-not (directory-files dir nil "^\\.fasm-")))
+      (dolist (buffer (list first second))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer (fasm--flymake-cancel))
+          (kill-buffer buffer)))
+      (delete-directory dir t))))
+
+(ert-deftest fasm-test-flymake-without-compiler-reports-empty ()
+  (with-temp-buffer
+    (let ((fasm-command "nonexistent-fasm-test-compiler") reported)
+      (fasm-flymake-backend (lambda (diags) (setq reported (list diags))))
+      (should (equal reported '(nil))))))
+
+(ert-deftest fasm-test-comment-jumps-to-gutter-and-back ()
+  (with-temp-buffer
+    (fasm-mode)
+    (insert "mov eax, 1")
+    (let ((start (point)))
+      (fasm-comment)
+      (should (= (save-excursion (search-backward ";") (current-column)) 32))
+      (fasm-comment)
+      (should (= (point) start)))))
+
+;; Fixtures made in tests/data by fasm 1.73.32 with
+;; fasm -s listing.fas listing.asm listing
+(ert-deftest fasm-test-listing-maps-lines-to-bytes ()
+  (let* ((dir fasm-test--data)
+         (listing (fasm--parse-fas (expand-file-name "listing.fas" dir)
+                                   (expand-file-name "listing" dir))))
+    (should (equal (fasm--listing-text (gethash 12 listing)) "00400078 48c7c001000000"))
+    (let ((fasm-listing-max-bytes 4))
+      (should (equal (fasm--listing-text (gethash 13 listing)) "0040007f bf000000+")))
+    (should (= (length (nth 2 (gethash 13 listing))) 12))))
+
+(ert-deftest fasm-test-syscall-number-from-earlier-load ()
+  (dolist (case '(("mov eax, 60\nsyscall" ("x64" . 60))
+                  ("xor eax, eax\nsyscall" ("x64" . 0))
+                  ("mov rax, SYS_write\nmov edi, 1\nsyscall" ("x64" . "write"))
+                  ("mov eax, 1\nint 0x80" ("x86" . 1))
+                  ("mov eax, 60\nnext:\nsyscall" nil)))
+    (with-temp-buffer
+      (insert (car case))
+      (fasm-mode)
+      (should (equal (fasm--syscall-at-point) (cadr case))))))
+
+(provide 'fasm-mode-test)
+;;; fasm-mode-test.el ends here
