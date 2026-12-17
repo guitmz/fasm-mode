@@ -2,20 +2,19 @@
 
 An Emacs major mode for [flat assembler](https://flatassembler.net) code.
 
-This started in 2013 as a fork of Fanael Linithien's fasm-mode and has
+This started as a fork of Fanael Linithien's fasm-mode (from 2013) and has
 since been rewritten over the years. Thanks Fanael for the start.
 
 What you get:
 
 - colours for every mnemonic and register fasm knows, plus directives, labels, numbers and the Windows header macros, each with its own face
 - indentation and folding for fasm 1 and fasmg blocks, braces included
-- completion, xref, imenu, outline and which-func, following your includes
+- completion, xref, imenu, outline and which-func, following your includes. Candidates say what they are (instruction, register, symbol and so on), and corfu or company show instruction docs
 - eldoc with a summary and operand forms for about 1400 instructions
 - build, run and debug commands, plus Flymake for fasm 1, fasmg and fasm2
 - the address and bytes of each line, and a disassembly view that follows point
 - a `;` key that hops to the trailing comment and back
 - syscall names in eldoc when [syscall.el](https://github.com/guitmz/syscall.el) is around
-- `fasm-ts-mode` when you have the `asm` tree-sitter grammar
 
 ## Install
 
@@ -133,12 +132,6 @@ Load [syscall.el](https://github.com/guitmz/syscall.el) and eldoc on a
 `mov eax, 60`, `xor eax, eax` or `mov rax, SYS_exit` before it, stopping at
 a label or another syscall. `syscall` uses the x64 table, `int 0x80` the x86
 one. `C-c C-s` opens the full entry.
-
-## Tree-sitter
-
-With the `asm` grammar installed, `fasm-mode` switches to `fasm-ts-mode` by
-itself. It does font-lock and basic indentation. The classic mode covers
-everything else.
 
 ## Hacking
 
