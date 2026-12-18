@@ -1235,7 +1235,8 @@ when objdump can't start."
     (unless process
       (ignore-errors (delete-file file))
       (with-current-buffer buffer
-        (special-mode))
+        (special-mode)
+        (setq truncate-lines t))
       (when (buffer-live-p source)
         (with-current-buffer source
           (fasm--disassembly-follow))))))
