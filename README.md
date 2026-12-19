@@ -60,8 +60,8 @@ Includes are followed relative to the including file and then through
 `fasm-include-path`. Flymake shows errors from included files on the
 `include` line, and its folder has to be writable for the temporary copy.
 
-The listing and disassembly read the `-s` symbols file, so they need fasm 1.
-The disassembly needs GNU objdump (`brew install binutils` on macOS).
+The listing and disassembly read the `-s` symbols file, so they need fasm 1
+and the disassembly needs GNU objdump.
 
 With [syscall.el](https://github.com/guitmz/syscall.el) loaded, eldoc on
 `syscall` or `int 0x80` names the call, taken from the last `mov eax, N`
