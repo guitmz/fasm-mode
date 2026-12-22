@@ -153,7 +153,9 @@ Fixed arguments are fine, like \"objdump --no-show-raw-insn\"."
   "Imenu expressions for `fasm-mode'.")
 
 (defconst fasm--definition-regexp
-  "^[ \t]*\\([[:word:]_.$@~?!]+\\|\\.[[:word:]_.$@~?!]+\\)\\(?:\\s-*:\\|\\s-+equ\\>\\|\\s-+fix\\>\\|\\s-*=\\)"
+  (let ((name "\\(?1:[[:word:]_.$@~?!]+\\)"))
+    (concat "^[ \t]*\\(?:\\(?:macro\\|struct?\\|proc\\|label\\)[ \t]+" name
+            "\\|" name "\\(?:\\s-*[:=]\\|\\s-+\\(?:equ\\|fix\\|du\\|[dr][bwdpfqt]\\)\\_>\\)\\)"))
   "Regexp matching definitional forms understood by xref.")
 
 (defconst fasm--nonlocal-label-regexp
@@ -176,7 +178,7 @@ Fixed arguments are fine, like \"objdump --no-show-raw-insn\"."
   "Short documentation strings used by `fasm-eldoc-function'.")
 
 (defconst fasm--block-opening-keywords
-  '("if" "while" "repeat" "virtual"
+  '("if" "while" "repeat" "virtual" "data"
     ;; fasmg closes these with end, fasm 1 wraps them in braces.
     "macro" "struc" "rept" "irp" "irps" "irpv" "match" "postpone"
     "iterate" "namespace" "calminstruction"
@@ -257,25 +259,38 @@ Fixed arguments are fine, like \"objdump --no-show-raw-insn\"."
 
 (defun fasm--dedents-p (code)
   "Return non-nil if the line CODE sits one level left of its body."
-  (or (string-match-p "\\`[{}]" code)
+  (or (string-match-p "\\`\\\\?[{}]" code)
       (member (fasm--first-word code)
               (append fasm--block-middle-keywords
                       fasm--block-closing-keywords))))
 
+(defun fasm--stays-put-p (code)
+  "Return non-nil if the line CODE often sits left of the code around it."
+  (string-match-p (concat fasm--definition-regexp
+                          "\\|^\\(?:section\\|segment\\|include\\)\\_>")
+                  code))
+
 (defun fasm--indentation ()
   "Return the column this line should be indented to."
-  (let ((column
-         (save-excursion
-           (catch 'found
-             (while (zerop (forward-line -1))
-               (let ((code (fasm--line-code)))
-                 (unless (string-empty-p code)
-                   (throw 'found (+ (current-indentation)
-                                    (if (fasm--opens-block-p code)
-                                        fasm-basic-offset
-                                      0))))))
-             0))))
-    (max 0 (if (fasm--dedents-p (fasm--line-code))
+  (let* ((code (fasm--line-code))
+         (own (current-indentation))
+         (column
+          (save-excursion
+            (catch 'found
+              (while (zerop (forward-line -1))
+                (let ((above (fasm--line-code))
+                      (column (current-indentation)))
+                  (unless (string-empty-p above)
+                    (throw 'found
+                           (cond ((fasm--opens-block-p above)
+                                  (+ column fasm-basic-offset))
+                                 ((fasm--stays-put-p code)
+                                  (if (fasm--stays-put-p above) column own))
+                                 ((string-suffix-p ":" above)
+                                  (+ column fasm-basic-offset))
+                                 (t column))))))
+              0))))
+    (max 0 (if (fasm--dedents-p code)
                (- column fasm-basic-offset)
              column))))
 
@@ -404,7 +419,8 @@ The include may reach it through other includes."
   "Return arguments and locals of the macro enclosing point."
   (save-excursion
     (let ((pos (point))
-          (separator "[ \t]*,[ \t]*\\|[ \t]+")
+          ;; Drops defaults and marks, so [a*] gives a.
+          (separator "\\(?:[:=][^,\n]*\\|[], \t*&[]\\)+")
           args)
       (when (re-search-backward
              (rx line-start
@@ -501,11 +517,13 @@ Candidates carry their kind and, for instructions, their summary."
   "Infer a likely output filename for the current buffer."
   (when buffer-file-name
     (let* ((base (file-name-sans-extension buffer-file-name))
-           (candidates (list base
-                             (concat base ".bin")
-                             (concat base ".o")
-                             (concat base ".obj")
-                             (concat base ".exe"))))
+           ;; A source without an extension must not be its own output.
+           (candidates (remove buffer-file-name
+                               (list base
+                                     (concat base ".bin")
+                                     (concat base ".o")
+                                     (concat base ".obj")
+                                     (concat base ".exe")))))
       (or (seq-find #'file-exists-p candidates)
           (car candidates)))))
 
@@ -673,7 +691,7 @@ COMMAND may include its own fixed arguments."
   (save-excursion
     (back-to-indentation)
     (looking-at
-     (rx (or (seq (or "else" "end") symbol-end) "{" "}")
+     (rx (or (seq (or "else" "end") symbol-end) (seq (? "\\") (in "{}")))
          (* (in " " "\t"))
          (? ";" (* nonl))
          line-end))))
@@ -759,7 +777,7 @@ With ARG, move backward ARG definitions."
          (rx line-start
              (* (in " " "\t"))
              (or "section" "macro" "struc"
-                 (+ (or (syntax word) (syntax symbol))) ":"))
+                 (seq (+ (or (syntax word) (syntax symbol))) ":")))
          nil 'move)))))
 
 (defun fasm-end-of-defun (&optional arg)
@@ -777,7 +795,7 @@ With ARG, move forward ARG definitions."
                           (rx line-start
                               (* (in " " "\t"))
                               (or "section" "macro" "struc"
-                                  (+ (or (syntax word) (syntax symbol))) ":")))))
+                                  (seq (+ (or (syntax word) (syntax symbol))) ":"))))))
           (forward-line 1))
         (unless (bobp)
           (forward-line -1)
@@ -814,7 +832,8 @@ deleted."
                     (when (buffer-live-p log) (kill-buffer log))
                     (dolist (file (list copy output fas))
                       (ignore-errors (delete-file file))))))
-    (with-temp-file copy (insert-buffer-substring source))
+    (let ((coding-system-for-write buffer-file-coding-system))
+      (without-restriction (write-region nil nil copy nil 'silent)))
     (condition-case err
         (make-process
          :name name :noquery t :buffer log :connection-type 'pipe
@@ -828,9 +847,10 @@ deleted."
              (unwind-protect
                  (when (buffer-live-p source)
                    (with-current-buffer source
-                     (funcall callback proc
-                              (with-current-buffer log (buffer-string))
-                              copy output fas)))
+                     (without-restriction
+                       (funcall callback proc
+                                (with-current-buffer log (buffer-string))
+                                copy output fas))))
                (funcall cleanup)))))
       (error (funcall cleanup)
              (signal (car err) (cdr err))))))
@@ -1163,35 +1183,37 @@ Not the margin, since Flymake uses it on terminals."
 (defun fasm--objdump-regions (file)
   "Return objdump argument lists for the parts of FILE the listing covers.
 Each ELF segment or PE section gets disassembled as raw bytes at its
-real address, so files with no section headers work too.  Headers from
-`format' are skipped."
+real address, so files with no section headers work too.  A change of
+code size starts a new part.  Headers from `format' are skipped."
   (let ((case-fold-search t)
-        headers regions)
+        headers entries regions)
     (save-excursion
       (goto-char (point-min))
       (while (re-search-forward "^[ \t]*format\\_>" nil t)
         (push (line-number-at-pos) headers)))
     (maphash
      (lambda (line entry)
-       (pcase-let* ((`(,address ,bits ,bytes ,offset) entry)
-                    (shown (max address offset))
-                    (key (- shown offset))
-                    (region (alist-get key regions)))
-         (unless (or (string-empty-p bytes) (memq line headers))
-           (setf (alist-get key regions)
-                 (list (min shown (or (nth 0 region) shown))
-                       (max (+ shown (length bytes)) (or (nth 1 region) 0))
-                       (or (nth 2 region) bits))))))
+       (unless (or (string-empty-p (nth 2 entry)) (memq line headers))
+         (push entry entries)))
      fasm--listing)
+    (pcase-dolist (`(,address ,bits ,bytes ,offset)
+                   (sort entries (lambda (a b) (< (nth 3 a) (nth 3 b)))))
+      (let* ((start (max address offset))
+             (end (+ start (length bytes)))
+             (key (list (- start offset) bits))
+             (region (car regions)))
+        (if (equal key (car region))
+            (setf (nth 2 region) (max end (nth 2 region)))
+          (push (list key start end) regions))))
     (mapcar (lambda (region)
-              (pcase-let ((`(,key ,start ,end ,bits) region))
+              (pcase-let ((`((,shift ,bits) ,start ,end) region))
                 (list "-D" "-b" "binary" "-M" "intel"
                       "-m" (pcase bits (64 "i386:x86-64") (16 "i8086") (_ "i386"))
-                      (format "--adjust-vma=0x%x" key)
+                      (format "--adjust-vma=0x%x" shift)
                       (format "--start-address=0x%x" start)
                       (format "--stop-address=0x%x" end)
                       file)))
-            (sort regions (lambda (a b) (< (nth 1 a) (nth 1 b)))))))
+            (nreverse regions))))
 
 (defun fasm--disassemble (output)
   "Disassemble OUTPUT into the disassembly view of this buffer."
@@ -1245,7 +1267,7 @@ when objdump can't start."
   "Show the instruction of the current line in the disassembly view."
   (when-let* ((buffer fasm--disassembly-buffer)
               ((buffer-live-p buffer))
-              (entry (and fasm--listing (gethash (line-number-at-pos) fasm--listing)))
+              (entry (and fasm--listing (gethash (line-number-at-pos nil t) fasm--listing)))
               (address (max (car entry) (nth 3 entry)))
               ((not (eql address fasm--disassembly-address))))
     (setq fasm--disassembly-address address)
@@ -1268,7 +1290,7 @@ when objdump can't start."
         (add-hook 'after-save-hook #'fasm--listing-refresh nil t)
         (fasm--listing-refresh))
     (remove-hook 'after-save-hook #'fasm--listing-refresh t))
-  (fasm--listing-show))
+  (without-restriction (fasm--listing-show)))
 
 (defun fasm-align-operands (beg end)
   "Align operands within the active region from BEG to END."
@@ -1333,20 +1355,23 @@ block, move past its end."
 ;;;###autoload
 (defalias 'fasm-source-p
   (lambda ()
-    (save-excursion
-      (goto-char (point-min))
-      (let ((case-fold-search t))
-        (re-search-forward
-         (concat "^[ \t]*\\(?:format[ \t]+\\(?:ELF\\|PE\\|MZ\\|COFF\\|MS\\|binary\\)"
-                 "\\|include[ \t]+['\"]\\)")
-         (min (point-max) (+ (point-min) 2048))
-         t))))
+    ;; This runs before the extension rules, so leave other files to them.
+    (when (member (file-name-extension (downcase (or buffer-file-name "")))
+                  '(nil "asm"))
+      (save-excursion
+        (goto-char (point-min))
+        (let ((case-fold-search t))
+          (re-search-forward
+           (concat "^[ \t]*\\(?:format[ \t]+\\(?:ELF\\|PE\\|MZ\\|COFF\\|MS\\|binary\\)"
+                   "\\|include[ \t]+['\"]\\)")
+           (min (point-max) (+ (point-min) 2048))
+           t)))))
   "Return non-nil when the current buffer looks like FASM source.")
 ;;;###autoload
 (add-to-list 'magic-mode-alist '(fasm-source-p . fasm-mode))
 
 (add-to-list 'compilation-error-regexp-alist-alist
-             '(fasm "^\\([^:\n]+\\):?[[:space:]]*\\[\\([0-9]+\\)\\]:[[:space:]]*\\(?:error:\\|warning:\\)?[[:space:]]*\\(.*\\)$" 1 2 nil 2))
+             '(fasm "^\\([^[\n]+\\) \\[\\([0-9]+\\)\\].*:$" 1 2 nil 2))
 (add-to-list 'compilation-error-regexp-alist 'fasm)
 
 ;;;###autoload
@@ -1357,6 +1382,8 @@ block, move past its end."
   (fasm--setup-hideshow)
   (setq-local font-lock-defaults '(fasm-font-lock-keywords nil t))
   (setq-local indent-line-function #'fasm-indent-line)
+  ;; RET must not move the line just typed.
+  (setq-local electric-indent-inhibit t)
   (setq-local comment-start-skip ";+[ \t]*")
   (setq-local comment-use-syntax t)
   (setq-local comment-start ";")
@@ -1367,7 +1394,7 @@ block, move past its end."
               (rx line-start
                   (* (in " " "\t"))
                   (or "section" "segment" "macro" "struc"
-                      (+ (or (syntax word) (syntax symbol))) ":")))
+                      (seq (+ (or (syntax word) (syntax symbol))) ":"))))
   (setq-local outline-level #'fasm-outline-level)
   (setq-local completion-at-point-functions '(fasm-completion-at-point))
   (add-hook 'eldoc-documentation-functions #'fasm-eldoc-function nil t)

@@ -32,8 +32,8 @@ Needs Emacs 29.1 or newer. With Emacs 30:
 On Emacs 29 run `M-x package-vc-install` with the same URL once and drop
 the `:vc` line. From a clone, use `:load-path "/path/to/fasm-mode"` instead.
 
-It opens `.fasm` and `.inc` files, and any file with a fasm `format` line or
-a quoted `include` near the top.
+It opens `.fasm` and `.inc` files, plus `.asm` files and files with no
+extension that have a fasm `format` line or a quoted `include` near the top.
 
 ## Keys
 

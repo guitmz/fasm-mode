@@ -230,6 +230,10 @@
   (dolist (text '("CC=cc\ninclude config.mk\n" "formatted = 1\n" "Section one\n"))
     (with-temp-buffer
       (insert text)
+      (should-not (fasm-source-p))))
+  (with-temp-buffer
+    (insert "include ':app'\n")
+    (let ((buffer-file-name "/tmp/settings.gradle"))
       (should-not (fasm-source-p)))))
 
 (ert-deftest fasm-test-autoloads-carry-the-source-check ()
@@ -349,7 +353,9 @@
 (ert-deftest fasm-test-default-output-file-falls-back-to-basename ()
   (with-temp-buffer
     (setq buffer-file-name "/tmp/input.asm")
-    (should (equal (fasm--default-output-file) "/tmp/input"))))
+    (should (equal (fasm--default-output-file) "/tmp/input"))
+    (setq buffer-file-name "/tmp/input")
+    (should (equal (fasm--default-output-file) "/tmp/input.bin"))))
 
 (ert-deftest fasm-test-highlights-struct-fields-and-placeholders ()
   (should (eq (fasm-test--face-at ".field dd ?\n" ".field")
@@ -480,6 +486,84 @@
       (insert (car case))
       (fasm-mode)
       (should (equal (fasm--syscall-at-point) (cadr case))))))
+
+(ert-deftest fasm-test-indents-around-labels-and-nested-blocks ()
+  (dolist (text '("start:\n  mov eax, 1\n.loop:\n  dec eax\n  ret\nmsg db 'x'\nlen = 1\n"
+                  "if 1\n  data import\n    dd 0\n  end data\n  nop\nend if\n"
+                  "macro a {\n  macro b \\{\n    nop\n  \\}\n}\nnop\n"
+                  "struct P\n  x dd ?\n  y dd ?\nends\n"))
+    (with-temp-buffer
+      (insert text)
+      (fasm-mode)
+      (indent-region (point-min) (point-max))
+      (should (equal (buffer-string) text)))))
+
+(ert-deftest fasm-test-newline-keeps-typed-indentation ()
+  (with-temp-buffer
+    (fasm-mode)
+    (electric-indent-local-mode 1)
+    (insert "nop\n    nop")
+    (setq last-command-event ?\n)
+    (call-interactively #'newline)
+    (should (string-prefix-p "nop\n    nop\n" (buffer-string)))))
+
+(ert-deftest fasm-test-defuns-and-outline-stop-at-labels ()
+  (with-temp-buffer
+    (insert "a:\n  nop\nb:\n  inc eax\n  ret\nc:\n  ret\n")
+    (fasm-mode)
+    (goto-char (point-min))
+    (search-forward "inc")
+    (beginning-of-line)
+    (should-not (looking-at-p outline-regexp))
+    (narrow-to-defun)
+    (should (equal (buffer-string) "b:\n  inc eax\n  ret\n"))))
+
+(ert-deftest fasm-test-finds-every-kind-of-definition ()
+  (with-temp-buffer
+    (insert "msg db 'x'\nmacro foo a\nproc main\nlabel x dword\npush dword 1\n")
+    (fasm-mode)
+    (should (equal (fasm--buffer-symbols) '("msg" "foo" "main" "x")))))
+
+(ert-deftest fasm-test-macro-arguments-lose-their-marks ()
+  (with-temp-buffer
+    (insert "macro m a*, [b], c:1, d = 2 {\n  nop\n}\n")
+    (fasm-mode)
+    (search-backward "nop")
+    (should (equal (fasm--macro-args-at-point) '("a" "b" "c" "d")))))
+
+(ert-deftest fasm-test-build-errors-link-to-the-source ()
+  (let ((regexp (cadr (assq 'fasm compilation-error-regexp-alist-alist))))
+    (dolist (line '("/tmp/n.asm [3]:" "/tmp/n.asm [3] foo [1]:"))
+      (should (string-match regexp line))
+      (should (equal (match-string 1 line) "/tmp/n.asm"))
+      (should (equal (match-string 2 line) "3")))))
+
+(ert-deftest fasm-test-copy-has-the-whole-buffer-in-its-encoding ()
+  (let* ((dir (make-temp-file "fasm-copy" t))
+         (fasm-command "true")
+         bytes)
+    (unwind-protect
+        (with-temp-buffer
+          (setq buffer-file-name (expand-file-name "main.asm" dir)
+                buffer-file-coding-system 'latin-1)
+          (insert "db 'é'\nnop\n")
+          (narrow-to-region (- (point) 4) (point))
+          (fasm--assemble-copy "fasm-copy" nil
+                               (lambda (_proc _log copy &rest _)
+                                 (setq bytes (fasm--file-bytes copy))))
+          (with-timeout (5)
+            (while (not bytes) (accept-process-output nil 0.05)))
+          (set-buffer-modified-p nil)
+          (should (equal bytes "db '\351'\nnop\n")))
+      (delete-directory dir t))))
+
+(ert-deftest fasm-test-objdump-regions-split-on-code-size ()
+  (with-temp-buffer
+    (setq fasm--listing (make-hash-table))
+    (puthash 2 '(#x7c00 16 "\x90" 0) fasm--listing)
+    (puthash 4 '(#x7c01 32 "\x90" 1) fasm--listing)
+    (should (equal (mapcar (lambda (args) (nth 6 args)) (fasm--objdump-regions "out"))
+                   '("i8086" "i386")))))
 
 (provide 'fasm-mode-test)
 ;; Two include levels, main.asm -> a.inc -> b.inc.
